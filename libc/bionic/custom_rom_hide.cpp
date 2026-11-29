@@ -137,6 +137,14 @@ static const char* const kAllowlistedPackages[] = {
     nullptr
 };
 
+static const char* const kAllowlistedExes[] = {
+    "/system/bin/crash_dump64",
+    "/system/bin/crash_dump32",
+    "/apex/com.android.runtime/bin/crash_dump64",
+    "/apex/com.android.runtime/bin/crash_dump32",
+    nullptr
+};
+
 #define DM_MAJOR 253u
 
 struct PartitionDevEntry {
@@ -262,6 +270,17 @@ static bool name_is_zygote(const char* name) {
 
 static bool compute_exempt(bool* is_zygote) {
     *is_zygote = false;
+
+    int saved_errno = errno;
+    char exe_path[256];
+    ssize_t exe_len = raw_readlinkat("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    errno = saved_errno;
+    if (exe_len > 0 && static_cast<size_t>(exe_len) < sizeof(exe_path) - 1) {
+        exe_path[exe_len] = '\0';
+        for (const char* const* p = kAllowlistedExes; *p; ++p) {
+            if (strcmp(exe_path, *p) == 0) return true;
+        }
+    }
 
     char name[256];
     if (!read_cmdline_name(name, sizeof(name))) return false;
