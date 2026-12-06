@@ -258,13 +258,59 @@ static bool read_cmdline_name(char* out, size_t out_size) {
     return true;
 }
 
+static bool selinux_context_is_zygote(const char* ctx) {
+    if (!ctx) return false;
+    // Expected SELinux context format: "u:r:<domain>:s0..."
+    const char* c1 = strchr(ctx, ':');
+    if (!c1) return false;
+    const char* c2 = strchr(c1 + 1, ':');
+    if (!c2) return false;
+    const char* domain = c2 + 1;
+    const char* c3 = strchr(domain, ':');
+    size_t dlen = c3 ? static_cast<size_t>(c3 - domain) : strcspn(domain, "\r\n");
+    if (dlen == 0) return false;
+
+    static const PrefixEntry kZygoteDomains[] = {
+        PE("zygote"),
+        PE("zygote_next"),
+        PE("webview_zygote"),
+        PE("app_zygote"),
+        PE("native_app_zygote"),
+        PE("native_webview_zygote"),
+        { nullptr, 0 }
+    };
+    for (const PrefixEntry* z = kZygoteDomains; z->str; ++z) {
+        if (dlen == z->len && memcmp(domain, z->str, dlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool current_selinux_domain_is_zygote() {
+    int fd = raw_openat("/proc/thread-self/attr/current", O_RDONLY);
+    if (fd < 0) fd = raw_openat("/proc/self/attr/current", O_RDONLY);
+    if (fd < 0) return false;
+
+    char buf[128];
+    ssize_t n = raw_read(fd, buf, sizeof(buf) - 1);
+    raw_close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return selinux_context_is_zygote(buf);
+}
+
 static bool name_is_zygote(const char* name) {
     size_t len = strlen(name);
     static const char kZygoteSuffix[] = "_zygote";
     size_t slen = sizeof(kZygoteSuffix) - 1;
     if (len >= slen && strcmp(name + len - slen, kZygoteSuffix) == 0) return true;
+    static const char kZygoteNativeSuffix[] = "_zygote_native";
+    size_t nslen = sizeof(kZygoteNativeSuffix) - 1;
+    if (len >= nslen && strcmp(name + len - nslen, kZygoteNativeSuffix) == 0) return true;
     if (strcmp(name, "zygote") == 0 || strcmp(name, "zygote64") == 0) return true;
+    if (strcmp(name, "zygote_next") == 0 || strcmp(name, "zygote_next64") == 0 ||
+        strcmp(name, "zygote_next32") == 0) return true;
     if (strcmp(name, "usap32") == 0 || strcmp(name, "usap64") == 0) return true;
+    if (strcmp(name, "<pre-initialized>") == 0) return true;
     return false;
 }
 
@@ -272,18 +318,33 @@ static bool compute_exempt(bool* is_zygote) {
     *is_zygote = false;
 
     int saved_errno = errno;
+    // Android 17's zygote_next drops UID and rewrites /proc/self/cmdline before calling
+    // selinux_android_setcontext(). Exempt any process still executing in a zygote SELinux
+    // domain without pinning the per-PID cache across setcon().
+    if (current_selinux_domain_is_zygote()) {
+        errno = saved_errno;
+        *is_zygote = true;
+        return true;
+    }
+
     char exe_path[256];
     ssize_t exe_len = raw_readlinkat("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    errno = saved_errno;
     if (exe_len > 0 && static_cast<size_t>(exe_len) < sizeof(exe_path) - 1) {
         exe_path[exe_len] = '\0';
         for (const char* const* p = kAllowlistedExes; *p; ++p) {
-            if (strcmp(exe_path, *p) == 0) return true;
+            if (strcmp(exe_path, *p) == 0) {
+                errno = saved_errno;
+                return true;
+            }
         }
     }
 
     char name[256];
-    if (!read_cmdline_name(name, sizeof(name))) return false;
+    if (!read_cmdline_name(name, sizeof(name))) {
+        errno = saved_errno;
+        return false;
+    }
+    errno = saved_errno;
 
     if (name_is_zygote(name)) { *is_zygote = true; return true; }
 
@@ -694,10 +755,33 @@ static char* read_file_raw(const char* path, size_t* out_size) {
 }
 
 typedef bool (*LinePredicate)(const char* line, void* ctx);
-typedef void (*LineWriter)(int mem_fd, char* line, size_t line_len, void* ctx);
+typedef bool (*LineWriter)(int mem_fd, char* line, size_t line_len, void* ctx);
 
-static void write_line_raw(int mem_fd, char* line, size_t line_len, void*) {
-    raw_write(mem_fd, line, line_len);
+static bool write_all_raw(int fd, const void* buf, size_t count) {
+    const char* p = static_cast<const char*>(buf);
+    size_t remaining = count;
+    while (remaining > 0) {
+        ssize_t n = raw_write(fd, p, remaining);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        remaining -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static void discard_encoded_memfd(int mem_fd) {
+    if (mem_fd >= 0) {
+        custom_rom_hide_unregister_fd(mem_fd);
+        raw_close(mem_fd);
+    }
+}
+
+static bool write_line_raw(int mem_fd, char* line, size_t line_len, void*) {
+    return write_all_raw(mem_fd, line, line_len);
 }
 
 static int filter_file_with(const char* path, LinePredicate drop, LineWriter writer, void* ctx) {
@@ -718,14 +802,21 @@ static int filter_file_with(const char* path, LinePredicate drop, LineWriter wri
         char saved = pos[line_len];
         pos[line_len] = '\0';
         if (!drop || !drop(pos, ctx)) {
-            (writer ? writer : write_line_raw)(mem_fd, pos, line_len, ctx);
+            if (!(writer ? writer : write_line_raw)(mem_fd, pos, line_len, ctx)) {
+                free(content);
+                discard_encoded_memfd(mem_fd);
+                return -1;
+            }
         }
         pos[line_len] = saved;
         pos += line_len;
     }
 
     free(content);
-    raw_lseek(mem_fd, 0, SEEK_SET);
+    if (raw_lseek(mem_fd, 0, SEEK_SET) < 0) {
+        discard_encoded_memfd(mem_fd);
+        return -1;
+    }
     return mem_fd;
 }
 
@@ -750,12 +841,12 @@ static void replace_all_cmdline(char* content, size_t len, const char* needle, s
                             sizeof(replacement) - 1); \
     } while (false)
 
-static void filter_cmdline(int mem_fd, char* content, size_t len) {
+static bool filter_cmdline(int mem_fd, char* content, size_t len) {
     REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=orange", "androidboot.verifiedbootstate=green ");
     REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=yellow", "androidboot.verifiedbootstate=green ");
     REPLACE_CMDLINE_LITERAL(content, len, "androidboot.flash.locked=0", "androidboot.flash.locked=1");
     REPLACE_CMDLINE_LITERAL(content, len, "androidboot.vbmeta.device_state=unlocked", "androidboot.vbmeta.device_state=locked  ");
-    raw_write(mem_fd, content, strnlen(content, len));
+    return write_all_raw(mem_fd, content, strnlen(content, len));
 }
 
 struct MountDm { const char* mnt; const char* dev; };
@@ -814,7 +905,7 @@ static void rewrite_rw_options_in_place(char* start) {
     }
 }
 
-static void write_spoofed_mount_line(int mem_fd, char* line, size_t line_len, void* ctx) {
+static bool write_spoofed_mount_line(int mem_fd, char* line, size_t line_len, void* ctx) {
     const ProcFilterType type = ctx ? *static_cast<ProcFilterType*>(ctx) : PROC_FILTER_MOUNTS;
     const size_t mnt_field = (type == PROC_FILTER_MOUNTINFO) ? 4 : 1;
     const char* mnt_start = nullptr;
@@ -842,14 +933,13 @@ static void write_spoofed_mount_line(int mem_fd, char* line, size_t line_len, vo
             if (dev_start) {
                 char* dev_end = strchr(dev_start, ' ');
                 if (!dev_end) dev_end = dev_start + strlen(dev_start);
-                raw_write(mem_fd, line, dev_start - line);
-                raw_write(mem_fd, replacement, strlen(replacement));
-                raw_write(mem_fd, dev_end, line_len - (dev_end - line));
-                return;
+                return write_all_raw(mem_fd, line, static_cast<size_t>(dev_start - line)) &&
+                       write_all_raw(mem_fd, replacement, strlen(replacement)) &&
+                       write_all_raw(mem_fd, dev_end, line_len - static_cast<size_t>(dev_end - line));
             }
         }
     }
-    raw_write(mem_fd, line, line_len);
+    return write_all_raw(mem_fd, line, line_len);
 }
 
 static bool drop_proc_line(const char* line, void* ctx) {
@@ -957,16 +1047,17 @@ int custom_rom_hide_filter_proc(const char* path) {
         int mem_fd = create_encoded_memfd(path);
         if (mem_fd < 0) { free(raw); errno = saved_errno; return -1; }
 
+        bool ok = false;
         if (type == PROC_FILTER_OSRELEASE) {
             char clean_rel[65] = {};
             size_t rlen = strcspn(raw, "\r\n");
             raw[rlen] = '\0';
             if (normalize_gki_release_str(raw, clean_rel, sizeof(clean_rel))) {
-                raw_write(mem_fd, clean_rel, strlen(clean_rel));
-                raw_write(mem_fd, "\n", 1);
+                ok = write_all_raw(mem_fd, clean_rel, strlen(clean_rel)) &&
+                     write_all_raw(mem_fd, "\n", 1);
             } else {
-                raw_write(mem_fd, raw, strlen(raw));
-                raw_write(mem_fd, "\n", 1);
+                ok = write_all_raw(mem_fd, raw, strlen(raw)) &&
+                     write_all_raw(mem_fd, "\n", 1);
             }
         } else {
             const char* kPrefix = "Linux version ";
@@ -978,21 +1069,25 @@ int custom_rom_hide_filter_proc(const char* path) {
                     char clean_rel[65] = {};
                     memcpy(orig_rel, rel_start, static_cast<size_t>(rel_end - rel_start));
                     if (normalize_gki_release_str(orig_rel, clean_rel, sizeof(clean_rel))) {
-                        raw_write(mem_fd, kPrefix, strlen(kPrefix));
-                        raw_write(mem_fd, clean_rel, strlen(clean_rel));
-                        raw_write(mem_fd, rel_end, strlen(rel_end));
+                        ok = write_all_raw(mem_fd, kPrefix, strlen(kPrefix)) &&
+                             write_all_raw(mem_fd, clean_rel, strlen(clean_rel)) &&
+                             write_all_raw(mem_fd, rel_end, strlen(rel_end));
                     } else {
-                        raw_write(mem_fd, raw, fsize);
+                        ok = write_all_raw(mem_fd, raw, fsize);
                     }
                 } else {
-                    raw_write(mem_fd, raw, fsize);
+                    ok = write_all_raw(mem_fd, raw, fsize);
                 }
             } else {
-                raw_write(mem_fd, raw, fsize);
+                ok = write_all_raw(mem_fd, raw, fsize);
             }
         }
         free(raw);
-        raw_lseek(mem_fd, 0, SEEK_SET);
+        if (!ok || raw_lseek(mem_fd, 0, SEEK_SET) < 0) {
+            discard_encoded_memfd(mem_fd);
+            errno = saved_errno;
+            return -1;
+        }
         errno = saved_errno;
         return mem_fd;
     }
@@ -1012,10 +1107,14 @@ int custom_rom_hide_filter_proc(const char* path) {
     int mem_fd = create_encoded_memfd(path);
     if (mem_fd < 0) { free(content); errno = saved_errno; return -1; }
 
-    filter_cmdline(mem_fd, content, file_size);
+    bool ok = filter_cmdline(mem_fd, content, file_size);
 
     free(content);
-    raw_lseek(mem_fd, 0, SEEK_SET);
+    if (!ok || raw_lseek(mem_fd, 0, SEEK_SET) < 0) {
+        discard_encoded_memfd(mem_fd);
+        errno = saved_errno;
+        return -1;
+    }
     errno = saved_errno;
     return mem_fd;
 }
